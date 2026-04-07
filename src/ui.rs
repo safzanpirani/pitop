@@ -101,7 +101,7 @@ fn render_header(f: &mut Frame, app: &AppState, area: Rect, now: chrono::DateTim
 
     let title_line = Line::from(vec![
         Span::styled(
-            " cctop ",
+            " pitop ",
             Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled("─", Style::default().fg(COL_DIM)),
@@ -276,7 +276,7 @@ fn render_graph(f: &mut Frame, app: &AppState, area: Rect, now: chrono::DateTime
         .borders(Borders::TOP)
         .border_style(Style::default().fg(COL_DIM))
         .title(Span::styled(
-            " Token Activity ",
+            " Session Activity ",
             Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
         ));
 
@@ -585,7 +585,7 @@ fn render_help(f: &mut Frame, area: Rect) {
 
     let help_lines = vec![
         Line::from(Span::styled(
-            " cctop — Keyboard Shortcuts ",
+            " pitop — Keyboard Shortcuts ",
             Style::default()
                 .fg(title_fg)
                 .bg(bg)

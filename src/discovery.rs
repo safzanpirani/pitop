@@ -1,246 +1,211 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Olof Johansson
 //
-// Claude config path discovery and JSONL file location, adapted from ccusage.
+// Pi coding-agent session discovery and JSONL file classification.
 
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-use crate::types::FileIdentity;
+use crate::types::{FileIdentity, SessionHeader};
 
-const PROJECTS_DIR: &str = "projects";
+const SESSIONS_DIR: &str = "sessions";
+const DEFAULT_AGENT_DIR: &str = ".pi/agent";
+const PI_AGENT_DIR_ENV: &str = "PI_CODING_AGENT_DIR";
 
-/// Returns Claude config directories that contain a `projects/` subdirectory.
-pub fn get_claude_paths() -> Vec<PathBuf> {
-    if let Ok(env_val) = std::env::var("CLAUDE_CONFIG_DIR") {
-        let paths: Vec<PathBuf> = env_val
-            .split(',')
-            .map(|s| PathBuf::from(s.trim()))
-            .filter(|p| p.join(PROJECTS_DIR).is_dir())
-            .collect();
-        if !paths.is_empty() {
-            return paths;
+/// Returns Pi session roots to scan.
+///
+/// Priority:
+/// 1. Explicit override (from CLI)
+/// 2. `PI_CODING_AGENT_DIR/sessions`
+/// 3. `~/.pi/agent/sessions`
+pub fn get_pi_paths(session_dir_override: Option<&Path>) -> Vec<PathBuf> {
+    if let Some(dir) = session_dir_override {
+        return if dir.is_dir() {
+            vec![dir.to_path_buf()]
+        } else {
+            Vec::new()
+        };
+    }
+
+    if let Ok(agent_dir) = std::env::var(PI_AGENT_DIR_ENV) {
+        let sessions_dir = expand_home(Path::new(agent_dir.trim())).join(SESSIONS_DIR);
+        if sessions_dir.is_dir() {
+            return vec![sessions_dir];
         }
     }
 
-    let mut paths = Vec::new();
     if let Some(home) = dirs::home_dir() {
-        // ~/.claude (legacy and current default)
-        let default_claude = home.join(".claude");
-        if default_claude.join(PROJECTS_DIR).is_dir() {
-            paths.push(default_claude);
-        }
-
-        // ~/.config/claude (Claude Code v1.0.30+, used on macOS and Linux)
-        // Checked explicitly because dirs::config_dir() on macOS returns
-        // ~/Library/Application Support/ which is not where Claude stores data.
-        let dotconfig_claude = home.join(".config").join("claude");
-        if dotconfig_claude.join(PROJECTS_DIR).is_dir() && !paths.contains(&dotconfig_claude) {
-            paths.push(dotconfig_claude);
+        let default_dir = home.join(DEFAULT_AGENT_DIR).join(SESSIONS_DIR);
+        if default_dir.is_dir() {
+            return vec![default_dir];
         }
     }
-    // Also check the platform config dir (XDG on Linux, ~/Library/Application Support on macOS)
-    if let Some(config) = dirs::config_dir() {
-        let xdg_claude = config.join("claude");
-        if xdg_claude.join(PROJECTS_DIR).is_dir() && !paths.contains(&xdg_claude) {
-            paths.push(xdg_claude);
-        }
-    }
-    paths
+
+    Vec::new()
 }
 
-/// Returns the `projects/` directories for the given config bases.
-pub fn get_projects_dirs(claude_paths: &[PathBuf]) -> Vec<PathBuf> {
-    claude_paths
-        .iter()
-        .map(|p| p.join(PROJECTS_DIR))
-        .filter(|p| p.is_dir())
-        .collect()
-}
-
-/// Find all .jsonl files under `projects/` in each config dir.
-pub fn glob_usage_files(claude_paths: &[PathBuf]) -> Vec<PathBuf> {
+/// Find all session JSONL files beneath the given Pi session roots.
+pub fn glob_session_files(pi_paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for base in claude_paths {
-        let projects_dir = base.join(PROJECTS_DIR);
-        for entry in WalkDir::new(&projects_dir)
+    for base in pi_paths {
+        for entry in WalkDir::new(base)
             .follow_links(true)
             .into_iter()
             .filter_map(|e| e.ok())
         {
             if entry.file_type().is_file()
-                && let Some(ext) = entry.path().extension()
-                && ext == "jsonl"
+                && entry.path().extension().is_some_and(|ext| ext == "jsonl")
             {
                 files.push(entry.into_path());
             }
         }
     }
+
+    // Deterministic ordering matters for Pi because branched/forked sessions can
+    // copy historical entries into a later file. Sorting by session filename keeps
+    // older timestamped files ahead of newer ones in the common case.
+    files.sort_by(|a, b| {
+        let a_name = a
+            .file_name()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        let b_name = b
+            .file_name()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        a_name.cmp(&b_name).then_with(|| a.cmp(b))
+    });
+
     files
 }
 
-/// Extract project name from JSONL file path.
-/// e.g. `.../projects/-home-olof-ccusage/...` → `/home/olof/ccusage`
-pub fn extract_project_from_path(path: &Path) -> String {
-    let components: Vec<&str> = path
-        .components()
-        .map(|c| c.as_os_str().to_str().unwrap_or(""))
-        .collect();
-
-    for (i, comp) in components.iter().enumerate() {
-        if *comp == PROJECTS_DIR
-            && let Some(project_dir) = components.get(i + 1)
-        {
-            return decode_project_name(project_dir);
-        }
+/// Read only the first line of a Pi session file and parse its session header.
+pub fn read_session_header(path: &Path) -> Option<SessionHeader> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut first_line = String::new();
+    let bytes = reader.read_line(&mut first_line).ok()?;
+    if bytes == 0 {
+        return None;
     }
-    String::from("unknown")
+
+    let header: SessionHeader = serde_json::from_str(first_line.trim()).ok()?;
+    if header.entry_type == "session" {
+        Some(header)
+    } else {
+        None
+    }
 }
 
-/// Extract session ID from path.
-///
-/// For main session files: `.../projects/-proj/UUID.jsonl` → UUID (from filename stem)
-/// For files inside session dirs: `.../projects/-proj/UUID/subagents/agent.jsonl` → UUID
-pub fn extract_session_from_path(path: &Path) -> String {
-    let components: Vec<&str> = path
-        .components()
-        .map(|c| c.as_os_str().to_str().unwrap_or(""))
-        .collect();
-
-    // Find the "projects" component
-    for (i, comp) in components.iter().enumerate() {
-        if *comp == PROJECTS_DIR {
-            // components[i+1] is the project dir (e.g. "-home-olof-cctop")
-            // components[i+2] is either:
-            //   - "UUID.jsonl" (main session file) → use stem as session ID
-            //   - "UUID" (session directory) → use as session ID
-            if let Some(next) = components.get(i + 2) {
-                // If this component ends with .jsonl, it's a root session file
-                if next.ends_with(".jsonl") {
-                    return next.strip_suffix(".jsonl").unwrap_or(next).to_string();
-                }
-                // Otherwise it's the session UUID directory
-                return next.to_string();
-            }
-        }
+/// Extract project cwd from a Pi session file.
+/// Falls back to decoding the encoded parent directory name when possible.
+pub fn extract_project_from_path(path: &Path) -> String {
+    if let Some(header) = read_session_header(path) {
+        return header.cwd;
     }
 
-    // Fallback
+    path.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|name| name.to_str())
+        .and_then(decode_project_dir)
+        .unwrap_or_else(|| String::from("unknown"))
+}
+
+/// Extract session UUID from a Pi session file.
+pub fn extract_session_from_path(path: &Path) -> String {
+    if let Some(header) = read_session_header(path) {
+        return header.id;
+    }
+
     path.file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown")
         .to_string()
 }
 
-/// Extract subagent ID if this is a subagent file.
-/// `.../subagents/agent-abc123.jsonl` → Some("agent-abc123")
-pub fn extract_subagent_from_path(path: &Path) -> Option<String> {
-    let parent = path.parent()?;
-    let parent_name = parent.file_name()?.to_str()?;
-    if parent_name == "subagents" {
-        let stem = path.file_stem()?.to_str()?;
-        // Skip .meta.json files
-        if path.extension().is_some_and(|e| e == "jsonl") {
-            return Some(stem.to_string());
-        }
-    }
-    None
-}
-
-/// Build a FileIdentity from a JSONL file path.
+/// Pi currently stores one session per file, with no subagent sidecar files.
 pub fn classify_file(path: &Path) -> FileIdentity {
     FileIdentity {
         path: path.to_path_buf(),
         project: extract_project_from_path(path),
         session_id: extract_session_from_path(path),
-        subagent_id: extract_subagent_from_path(path),
+        subagent_id: None,
     }
 }
 
-fn decode_project_name(encoded: &str) -> String {
-    let stripped = encoded.strip_prefix('-').unwrap_or(encoded);
-    format!("/{}", stripped.replace('-', "/"))
+fn expand_home(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    }
+    if let Some(stripped) = raw.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(stripped);
+    }
+    path.to_path_buf()
+}
+
+fn decode_project_dir(encoded: &str) -> Option<String> {
+    let stripped = encoded.strip_prefix("--")?.strip_suffix("--")?;
+    Some(format!("/{}", stripped.replace('-', "/")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{create_dir_all, remove_dir_all, write};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("pitop-{name}-{nanos}"))
+    }
 
     #[test]
-    fn decode_simple_project() {
+    fn decode_default_pi_project_dir() {
         assert_eq!(
-            decode_project_name("-home-olof-ccusage"),
-            "/home/olof/ccusage"
+            decode_project_dir("--Users-safzan-Development-projects-pitop--"),
+            Some("/Users/safzan/Development/projects/pitop".to_string())
         );
     }
 
     #[test]
-    fn extract_project_from_typical_path() {
-        let path = PathBuf::from("/home/olof/.claude/projects/-home-olof-ccusage/abc123.jsonl");
-        assert_eq!(extract_project_from_path(&path), "/home/olof/ccusage");
+    fn classify_file_prefers_header_metadata() {
+        let dir = unique_temp_dir("classify-header");
+        create_dir_all(&dir).unwrap();
+        let file = dir.join("session.jsonl");
+        write(
+            &file,
+            concat!(
+                "{\"type\":\"session\",\"version\":3,\"id\":\"abc-123\",",
+                "\"timestamp\":\"2026-04-07T00:00:00.000Z\",",
+                "\"cwd\":\"/tmp/demo-project\"}\n"
+            ),
+        )
+        .unwrap();
+
+        let identity = classify_file(&file);
+        assert_eq!(identity.project, "/tmp/demo-project");
+        assert_eq!(identity.session_id, "abc-123");
+        assert!(identity.subagent_id.is_none());
+
+        remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn extract_session_from_root_jsonl() {
+    fn extract_project_falls_back_to_encoded_parent_dir() {
         let path = PathBuf::from(
-            "/home/olof/.claude/projects/-home-olof-cctop/a513fce4-09ec-4a5f-9f9c-0daf00107f45.jsonl",
+            "/Users/test/.pi/agent/sessions/--Users-test-Development-pitop--/2026-04-07_demo.jsonl",
         );
         assert_eq!(
-            extract_session_from_path(&path),
-            "a513fce4-09ec-4a5f-9f9c-0daf00107f45"
+            extract_project_from_path(&path),
+            "/Users/test/Development/pitop"
         );
-    }
-
-    #[test]
-    fn extract_session_from_subagent_path() {
-        let path = PathBuf::from(
-            "/home/olof/.claude/projects/-proj/a513fce4-09ec-4a5f/subagents/agent-abc.jsonl",
-        );
-        assert_eq!(extract_session_from_path(&path), "a513fce4-09ec-4a5f");
-    }
-
-    #[test]
-    fn extract_subagent_id() {
-        let path = PathBuf::from(
-            "/home/olof/.claude/projects/-proj/session/subagents/agent-a2d4e28a033f945b8.jsonl",
-        );
-        assert_eq!(
-            extract_subagent_from_path(&path),
-            Some("agent-a2d4e28a033f945b8".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_subagent_none_for_main_session() {
-        let path = PathBuf::from("/home/olof/.claude/projects/-proj/a513fce4.jsonl");
-        assert_eq!(extract_subagent_from_path(&path), None);
-    }
-
-    #[test]
-    fn extract_subagent_none_for_meta_json() {
-        let path = PathBuf::from(
-            "/home/olof/.claude/projects/-proj/session/subagents/agent-abc.meta.json",
-        );
-        assert_eq!(extract_subagent_from_path(&path), None);
-    }
-
-    #[test]
-    fn classify_main_session_file() {
-        let path = PathBuf::from("/home/olof/.claude/projects/-home-olof-cctop/a513fce4.jsonl");
-        let id = classify_file(&path);
-        assert_eq!(id.project, "/home/olof/cctop");
-        assert_eq!(id.session_id, "a513fce4");
-        assert!(id.subagent_id.is_none());
-    }
-
-    #[test]
-    fn classify_subagent_file() {
-        let path = PathBuf::from(
-            "/home/olof/.claude/projects/-home-olof-cctop/a513fce4/subagents/agent-abc.jsonl",
-        );
-        let id = classify_file(&path);
-        assert_eq!(id.project, "/home/olof/cctop");
-        assert_eq!(id.session_id, "a513fce4");
-        assert_eq!(id.subagent_id.as_deref(), Some("agent-abc"));
     }
 }

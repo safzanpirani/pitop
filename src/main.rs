@@ -3,8 +3,6 @@
 
 mod app;
 mod discovery;
-mod model_costs;
-mod pricing;
 mod types;
 mod ui;
 mod watcher;
@@ -21,11 +19,15 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use app::AppState;
-use discovery::get_claude_paths;
+use discovery::get_pi_paths;
 use types::WindowSize;
 
 #[derive(Parser)]
-#[command(name = "cctop", about = "Live Claude Code token monitor", version)]
+#[command(
+    name = "pitop",
+    about = "Live pi-coding-agent session monitor",
+    version
+)]
 struct Cli {
     /// Initial time window (1m, 5m, 15m, 30m, 1h, 2h, 4h, 8h, 24h)
     #[arg(short, long, default_value = "5m")]
@@ -38,6 +40,10 @@ struct Cli {
     /// List discovered projects and exit
     #[arg(long)]
     list_projects: bool,
+
+    /// Scan a specific Pi session directory instead of the default ~/.pi/agent/sessions
+    #[arg(long, value_name = "DIR")]
+    session_dir: Option<std::path::PathBuf>,
 
     /// UI refresh interval in milliseconds
     #[arg(long, default_value = "3000")]
@@ -59,18 +65,18 @@ fn main() -> io::Result<()> {
     let window = WindowSize::from_str_loose(&cli.window);
     let tick_rate = Duration::from_millis(cli.tick_rate);
 
-    // Discover Claude config paths
-    let claude_paths = get_claude_paths();
-    if claude_paths.is_empty() {
-        eprintln!("No Claude config directories found (~/.claude/projects/).");
-        eprintln!("Is Claude Code installed?");
+    // Discover Pi session roots
+    let pi_paths = get_pi_paths(cli.session_dir.as_deref());
+    if pi_paths.is_empty() {
+        eprintln!("No Pi session directories found (~/.pi/agent/sessions).");
+        eprintln!("Is pi-coding-agent installed and has it been used yet?");
         std::process::exit(1);
     }
 
     // --list-projects: print discovered projects and exit
     if cli.list_projects {
         use std::collections::BTreeSet;
-        let files = discovery::glob_usage_files(&claude_paths);
+        let files = discovery::glob_session_files(&pi_paths);
         let projects: BTreeSet<String> = files
             .iter()
             .map(|p| discovery::extract_project_from_path(p))
@@ -81,18 +87,11 @@ fn main() -> io::Result<()> {
         std::process::exit(0);
     }
 
-    // Load model pricing (download → cache → built-in fallback)
-    let (pricing_map, pricing_source) = model_costs::load_model_pricing();
-    pricing::set_pricing(pricing_map);
-
     // Print startup info before entering TUI
-    eprintln!(
-        "Pricing: {pricing_source}, scanning {} config path(s)...\n",
-        claude_paths.len(),
-    );
+    eprintln!("Scanning {} Pi session root(s)...\n", pi_paths.len());
 
     // Initial scan + start file watcher
-    let (initial_entries, watcher_rx) = watcher::start(claude_paths, types::MAX_RETENTION_SECS);
+    let (initial_entries, watcher_rx) = watcher::start(pi_paths, types::MAX_RETENTION_SECS);
 
     // Build initial app state
     let mut app = AppState::new(window, cli.project);

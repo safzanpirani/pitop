@@ -6,37 +6,56 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::Duration;
 
-// --- JSONL deserialization types (adapted from ccusage) ---
+// --- Pi session JSONL deserialization types ---
 
 #[derive(Debug, Deserialize)]
-pub struct RawRecord {
-    pub timestamp: String,
-    pub message: Message,
-    #[serde(rename = "costUSD")]
-    pub cost_usd: Option<f64>,
-    #[serde(rename = "requestId")]
-    pub request_id: Option<String>,
+pub struct SessionHeader {
+    #[serde(rename = "type")]
+    pub entry_type: String,
+    pub id: String,
+    pub cwd: String,
+    #[serde(rename = "parentSession")]
+    pub _parent_session: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct Message {
-    pub usage: Usage,
-    pub model: Option<String>,
+pub struct RawSessionEntry {
+    #[serde(rename = "type")]
+    pub entry_type: String,
     pub id: Option<String>,
+    pub timestamp: Option<String>,
+    pub message: Option<RawMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RawMessage {
+    pub role: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub usage: Option<Usage>,
+    pub timestamp: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Usage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
     #[serde(default)]
-    pub cache_creation_input_tokens: u64,
+    pub input: u64,
     #[serde(default)]
-    pub cache_read_input_tokens: u64,
-    pub speed: Option<String>,
+    pub output: u64,
+    #[serde(rename = "cacheRead", default)]
+    pub cache_read: u64,
+    #[serde(rename = "cacheWrite", default)]
+    pub cache_write: u64,
+    pub cost: Option<UsageCost>,
 }
 
-// --- cctop-specific types ---
+#[derive(Debug, Deserialize)]
+pub struct UsageCost {
+    #[serde(default)]
+    pub total: f64,
+}
+
+// --- pitop-specific types ---
 
 /// A parsed token usage entry, ready for windowed aggregation.
 #[derive(Debug, Clone)]
